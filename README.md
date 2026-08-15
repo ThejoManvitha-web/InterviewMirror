@@ -1,398 +1,249 @@
 # Interview Mirror
 
-AI-powered technical interview platform that analyzes your GitHub repository and conducts a personalized coding interview based on your actual code.
+Interview Mirror imports a GitHub repository, generates an AI-driven mock technical interview based on its actual code, runs the interview, and produces a scored analysis report of the candidate's answers.
 
-## Architecture
+**Stack:** FastAPI + PostgreSQL (pgvector) on the backend, React + Vite + Tailwind on the frontend, OpenRouter for LLM calls.
 
-```
-┌──────────────┐    ┌──────────────────┐    ┌─────────────┐
-│  React SPA   │───▶│  FastAPI Backend  │───▶│ PostgreSQL  │
-│  (Vite)      │    │                  │    │ + pgvector  │
-└──────────────┘    │  ┌────────────┐  │    └─────────────┘
-                    │  │ Agent Loop │  │
-                    │  │ LLM Tools  │  │    ┌─────────────┐
-                    │  └────────────┘  │───▶│   AWS S3    │
-                    └──────────────────┘    │ (PDF reports)│
-                                           └─────────────┘
-```
+---
 
-**Key technologies:** FastAPI, React, PostgreSQL + pgvector, SQLAlchemy (async), OpenRouter LLM (Gemini 2.5 Flash), boto3 (S3), ReportLab, JWT auth
+## 1. Prerequisites
 
-## Features
+Install these before you start:
 
-- **Agentic AI Interviewer** — LLM autonomously decides which code to inspect, what questions to ask, when to follow up, and when to stop
-- **RAG Pipeline** — Code chunks embedded with text-embedding-3-small, stored in pgvector, retrieved via cosine similarity
-- **LLM Function Calling** — 5 tools: `search_codebase`, `get_file_content`, `record_evaluation`, `decide_next_question`, `end_interview`
-- **OpenRouter LLM** — Access any model (Gemini, GPT, Claude, Llama) via a single OpenRouter API key
-- **PDF Reports** — Generated with ReportLab, uploaded to S3, downloaded via 15-minute presigned URLs
-- **JWT Authentication** — Stateless auth with bcrypt password hashing
+| Tool | Version | Notes |
+|---|---|---|
+| Python | 3.12 | Earlier 3.x versions may work but are untested here |
+| Node.js | 18+ | Needed for Vite 6 |
+| PostgreSQL | 14+ | Must support the `pgvector` extension |
+| Git | any recent version | |
 
-## Prerequisites
+You will also need:
+- An **OpenRouter API key** — https://openrouter.ai/keys (used for interview question generation and answer analysis)
+- A **GitHub personal access token** *(optional but recommended)* — https://github.com/settings/tokens (only needed to avoid GitHub's low unauthenticated rate limit when importing repos)
 
-- Python 3.11+
-- Node.js 18+
-- PostgreSQL 15+ with pgvector extension
-- AWS account (for S3 PDF storage)
-- OpenRouter API key (get one at https://openrouter.ai/keys)
-- GitHub personal access token (optional, for higher rate limits)
+---
 
-## Local Development Setup
-
-### 1. Clone and configure
+## 2. Clone the repo
 
 ```bash
 git clone <your-repo-url>
-cd InterviewMirror
+cd InterviewMirror_FINAL
 ```
 
-### 2. Backend setup
+---
+
+## 3. Database setup
+
+Interview Mirror uses PostgreSQL with the `pgvector` extension (for embedding-based code search). You do **not** need to manually create the extension — the first migration does that for you (`CREATE EXTENSION IF NOT EXISTS vector`).
+
+This project is built and tested against **[Neon](https://neon.tech)** (managed serverless Postgres), which supports `pgvector` out of the box. To set up your database:
+
+1. Create a free account at https://neon.tech.
+2. Create a new project (this gives you a database automatically — no need to run `CREATE DATABASE` manually).
+3. From the Neon dashboard, copy your connection string. It looks like:
+   ```
+   postgresql://<user>:<password>@<endpoint>.neon.tech/<dbname>?sslmode=require
+   ```
+4. You'll paste this into `backend/.env` as `DATABASE_URL` in the next step — but **change the prefix** from `postgresql://` to `postgresql+asyncpg://`, since the backend uses the async SQLAlchemy driver. For example:
+   ```
+   DATABASE_URL=postgresql+asyncpg://<user>:<password>@<endpoint>.neon.tech/<dbname>?ssl=require
+   ```
+   Note `asyncpg` expects `?ssl=require`, not `?sslmode=require` — Neon's copied string uses `sslmode`, which you need to change to `ssl` or `asyncpg` will error on connect.
+
+> **Prefer local/self-hosted Postgres instead?** That works too — install Postgres 14+ and the `pgvector` extension yourself (https://github.com/pgvector/pgvector#installation), then create a database with `psql -U postgres -c "CREATE DATABASE interview_mirror;"` and use a local `DATABASE_URL` instead of Neon's.
+
+---
+
+## 4. Backend setup
+
+All commands below are run from the `backend/` folder.
 
 ```bash
 cd backend
-python -m venv venv
-source venv/bin/activate  # Windows: venv\Scripts\activate
-pip install -r requirements.txt
-
-# Copy and fill environment variables
-cp .env.example .env
-# Edit .env with your actual values
 ```
 
-### 3. Database setup
+### 4.1 Create and activate a virtual environment
+
+**Windows (PowerShell):**
+```powershell
+python -m venv venv
+venv\Scripts\activate
+```
+
+**macOS / Linux:**
+```bash
+python3 -m venv venv
+source venv/bin/activate
+```
+
+You should see `(venv)` at the start of your prompt after this.
+
+### 4.2 Install dependencies
 
 ```bash
-# Create the database
-createdb interview_mirror
+pip install -r requirements.txt
+```
 
-# Enable pgvector extension (run in psql)
-psql interview_mirror -c "CREATE EXTENSION IF NOT EXISTS vector;"
+> **Note on bcrypt:** `requirements.txt` pins `bcrypt==4.0.1` alongside `passlib==1.7.4`. Do not upgrade `bcrypt` independently — versions 4.1+ break passlib 1.7.4's internal backend detection and will crash password hashing with a `ValueError`/`AttributeError` at runtime, not at install time.
 
-# Run migrations
+### 4.3 Configure environment variables
+
+Copy the example file and fill in your own values:
+
+```bash
+cp .env.example .env
+```
+
+Edit `backend/.env`:
+
+```env
+DATABASE_URL=postgresql+asyncpg://postgres:postgres@localhost:5432/interview_mirror
+JWT_SECRET=replace-with-a-long-random-string
+GITHUB_TOKEN=ghp_your_personal_access_token
+OPENROUTER_API_KEY=sk-or-v1-your-openrouter-key
+OPENROUTER_CHAT_MODEL=google/gemini-2.5-flash
+OPENROUTER_EMBEDDING_MODEL=openai/text-embedding-3-small
+STORAGE_DIR=storage
+FRONTEND_URL=http://localhost:5173
+```
+
+- `DATABASE_URL` — update the username/password/port/db-name to match your local Postgres.
+- `JWT_SECRET` — any long random string; used to sign auth tokens.
+- `GITHUB_TOKEN` — optional. Leave blank to still work, but you'll hit GitHub's 60-requests/hour unauthenticated limit fast.
+- `OPENROUTER_API_KEY` — required. Get one at https://openrouter.ai/keys. **Note:** having a key does not mean requests are free — most models (including the default `google/gemini-2.5-flash`) draw from a paid credit balance. Add a small amount of credit at https://openrouter.ai/settings/credits, or swap `OPENROUTER_CHAT_MODEL` to a `:free`-suffixed model for local testing (check current free models at https://openrouter.ai/models).
+- `FRONTEND_URL` — must match wherever the frontend actually runs (default Vite dev port is `5173`), since it's used for CORS.
+
+### 4.4 Run database migrations
+
+```bash
 alembic upgrade head
 ```
 
-### 4. Frontend setup
+This creates all tables and enables the `pgvector` extension. If this fails with an error mentioning `extension "vector" is not available`, your Postgres server doesn't have pgvector installed — go back to step 3.
+
+### 4.5 Start the backend
 
 ```bash
-cd frontend
-npm install
-cp .env.example .env
-# Set VITE_API_URL=http://localhost:8000
+uvicorn app.main:app --reload --reload-dir app
 ```
 
-### 5. Run locally
+**Important:** always include `--reload-dir app`. Running bare `uvicorn app.main:app --reload` from inside `backend/` makes the file watcher scan the entire folder, including `venv/` (tens of thousands of files) — this causes a reload crash loop where the server restarts itself repeatedly and never finishes starting. Scoping the watcher to `app/` avoids this entirely.
+
+You should see:
+```
+INFO:     Uvicorn running on http://127.0.0.1:8000
+[info     ] interview_mirror_starting
+INFO:     Application startup complete.
+```
+
+Verify it's up:
+```bash
+curl http://localhost:8000/api/health
+# {"status":"ok"}
+```
+
+Leave this terminal running. Interactive API docs are available at `http://localhost:8000/docs`.
+
+---
+
+## 5. Frontend setup
+
+Open a **new terminal** (keep the backend running in the first one).
 
 ```bash
-# Terminal 1: Backend
-cd backend
-uvicorn app.main:app --reload --port 8000
-
-# Terminal 2: Frontend
 cd frontend
+```
+
+### 5.1 Install dependencies
+
+```bash
+npm install
+```
+
+### 5.2 Configure environment variables
+
+```bash
+cp .env.example .env
+```
+
+Edit `frontend/.env`:
+
+```env
+VITE_API_URL=http://localhost:8000
+```
+
+This must point at your running backend from step 4.5.
+
+### 5.3 Start the frontend
+
+```bash
 npm run dev
 ```
 
-## Environment Variables
+Vite will print a local URL, typically:
+```
+Local:   http://localhost:5173/
+```
 
-### Backend (`backend/.env`)
+Open that URL in your browser.
 
-| Variable | Description | Example |
-|---|---|---|
-| `DATABASE_URL` | PostgreSQL connection string | `postgresql+asyncpg://user:pass@localhost/interview_mirror` |
-| `JWT_SECRET` | Secret key for JWT tokens | `your-secret-key-here` |
-| `JWT_ALGORITHM` | JWT algorithm | `HS256` |
-| `GITHUB_TOKEN` | GitHub PAT (optional) | `ghp_xxxxxxxxxxxx` |
-| `OPENROUTER_API_KEY` | OpenRouter API key | `sk-or-v1-...` |
-| `OPENROUTER_CHAT_MODEL` | Chat/interview model | `google/gemini-2.5-flash` |
-| `OPENROUTER_EMBEDDING_MODEL` | Embedding model | `openai/text-embedding-3-small` |
-| `AWS_ACCESS_KEY_ID` | AWS IAM access key | `AKIA...` |
-| `AWS_SECRET_ACCESS_KEY` | AWS IAM secret key | `wJal...` |
-| `AWS_REGION` | AWS region | `us-east-1` |
-| `AWS_S3_BUCKET` | S3 bucket name | `interview-mirror-reports` |
-| `FRONTEND_URL` | Frontend URL for CORS | `http://localhost:5173` |
+---
 
-### Frontend (`frontend/.env`)
+## 6. Verify everything works end-to-end
 
-| Variable | Description |
-|---|---|
-| `VITE_API_URL` | Backend API base URL |
+1. Open `http://localhost:5173`.
+2. Register a new account.
+3. Import a public GitHub repo (a small one first, to keep API/LLM calls cheap).
+4. Start a mock interview and answer a question.
+5. Check the generated report.
 
-## AWS S3 Setup
-
-### 1. Create S3 bucket
-
+If step 2 (register) fails with a 500 error mentioning `bcrypt`, see the note in section 4.2 — you likely have an unpinned/upgraded `bcrypt`. Run:
 ```bash
-aws s3 mb s3://interview-mirror-reports --region us-east-1
+pip uninstall bcrypt -y
+pip install bcrypt==4.0.1
 ```
 
-### 2. Block public access (required)
+If any LLM-dependent step (question generation, analysis) fails with an HTTP 402 error mentioning OpenRouter credits, your OpenRouter account balance is too low — see the `OPENROUTER_API_KEY` note in section 4.3.
 
-```bash
-aws s3api put-public-access-block \
-  --bucket interview-mirror-reports \
-  --public-access-block-configuration \
-  BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
-```
+---
 
-### 3. Create IAM policy
-
-Save as `s3-policy.json`:
-
-```json
-{
-  "Version": "2012-10-17",
-  "Statement": [
-    {
-      "Effect": "Allow",
-      "Action": [
-        "s3:PutObject",
-        "s3:GetObject",
-        "s3:HeadObject"
-      ],
-      "Resource": "arn:aws:s3:::interview-mirror-reports/*"
-    }
-  ]
-}
-```
-
-```bash
-aws iam create-policy \
-  --policy-name InterviewMirrorS3 \
-  --policy-document file://s3-policy.json
-```
-
-### 4. Create IAM user and attach policy
-
-```bash
-aws iam create-user --user-name interview-mirror-app
-aws iam attach-user-policy \
-  --user-name interview-mirror-app \
-  --policy-arn arn:aws:iam::<ACCOUNT_ID>:policy/InterviewMirrorS3
-aws iam create-access-key --user-name interview-mirror-app
-```
-
-Save the `AccessKeyId` and `SecretAccessKey` — these go in `backend/.env`.
-
-### 5. S3 CORS configuration (for presigned URL downloads)
-
-```json
-[
-  {
-    "AllowedHeaders": ["*"],
-    "AllowedMethods": ["GET"],
-    "AllowedOrigins": ["https://your-frontend-domain.vercel.app", "http://localhost:5173"],
-    "ExposeHeaders": ["Content-Disposition"],
-    "MaxAgeSeconds": 3600
-  }
-]
-```
-
-```bash
-aws s3api put-bucket-cors \
-  --bucket interview-mirror-reports \
-  --cors-configuration file://cors.json
-```
-
-## Testing
+## 7. Running tests (backend)
 
 ```bash
 cd backend
-
-# Run all tests
-pytest -v
-
-# Run specific test files
-pytest tests/test_auth.py -v
-pytest tests/test_storage.py -v    # Storage unit tests for local report & snapshot storage
+pytest
 ```
 
-All storage tests use temporary directories — no external services or credentials required.
+---
 
-## Deployment
-
-### Backend (Render)
-
-1. Create a new Web Service on Render
-2. Set build command: `pip install -r requirements.txt`
-3. Set start command: `uvicorn app.main:app --host 0.0.0.0 --port $PORT`
-4. Add all environment variables from `backend/.env`
-
-### Frontend (Vercel)
-
-1. Import the `frontend/` directory on Vercel
-2. Framework: Vite
-3. Set `VITE_API_URL` to your Render backend URL
-
-### Database (Neon)
-
-1. Create a PostgreSQL database on Neon
-2. Enable pgvector: `CREATE EXTENSION IF NOT EXISTS vector;`
-3. Run migrations: `alembic upgrade head`
-
-## API Examples
-
-### Register
-
-```bash
-curl -X POST http://localhost:8000/api/auth/register \
-  -H "Content-Type: application/json" \
-  -d '{"email": "user@example.com", "username": "devuser", "password": "pass123"}'
-```
-
-### Import repository
-
-```bash
-curl -X POST http://localhost:8000/api/repositories/ \
-  -H "Authorization: Bearer <token>" \
-  -H "Content-Type: application/json" \
-  -d '{"github_url": "https://github.com/owner/repo"}'
-```
-
-### Start interview
-
-```bash
-curl -X POST http://localhost:8000/api/interviews/start \
-  -H "Authorization: Bearer <token>" \
-  -H "Content-Type: application/json" \
-  -d '{"repository_id": 1}'
-```
-
-### Submit answer
-
-```bash
-curl -X POST http://localhost:8000/api/interviews/1/answer \
-  -H "Authorization: Bearer <token>" \
-  -H "Content-Type: application/json" \
-  -d '{"answer_text": "I used the repository pattern to..."}'
-```
-
-### Generate and download PDF report
-
-```bash
-# Generate
-curl -X POST http://localhost:8000/api/reports/1/generate \
-  -H "Authorization: Bearer <token>"
-
-# Download (returns a presigned URL, valid 15 minutes)
-curl http://localhost:8000/api/reports/1/download \
-  -H "Authorization: Bearer <token>"
-```
-
-## Example Interview Flow
-
-1. User pastes `https://github.com/user/fastapi-todo-app`
-2. Backend fetches repo tree, downloads priority files, chunks them, generates embeddings, stores in pgvector
-3. User clicks "Start Interview"
-4. AI agent uses `search_codebase("authentication flow")` → inspects files → asks: *"I see you're using JWT with HS256. Why did you choose symmetric signing over RS256 for this application?"*
-5. User answers, AI calls `record_evaluation` (scores across 5 dimensions), then `decide_next_question`
-6. After 5-10 questions, AI calls `end_interview` with a summary and overall score
-7. User generates a PDF report → uploaded to S3 → downloaded via presigned URL
-
-## Project Structure
+## 8. Project structure
 
 ```
-InterviewMirror/
-├── .gitignore
-├── README.md
+InterviewMirror_FINAL/
 ├── backend/
-│   ├── .env.example
-│   ├── requirements.txt
-│   ├── render.yaml
-│   ├── alembic.ini
-│   ├── alembic/
-│   │   ├── env.py
-│   │   ├── script.py.mako
-│   │   └── versions/
-│   │       └── 001_initial_schema.py
 │   ├── app/
-│   │   ├── __init__.py
+│   │   ├── api/          # FastAPI route handlers
+│   │   ├── llm/          # LLM provider abstraction (OpenRouter)
+│   │   ├── models/       # SQLAlchemy models
+│   │   ├── schemas/      # Pydantic request/response schemas
+│   │   ├── services/     # Business logic (auth, GitHub import, interviews, reports, storage)
 │   │   ├── config.py
 │   │   ├── database.py
-│   │   ├── main.py
-│   │   ├── models/
-│   │   │   ├── __init__.py
-│   │   │   ├── user.py
-│   │   │   ├── repository.py
-│   │   │   ├── analysis.py
-│   │   │   ├── interview.py
-│   │   │   └── report.py
-│   │   ├── schemas/
-│   │   │   ├── user.py
-│   │   │   ├── repository.py
-│   │   │   ├── interview.py
-│   │   │   └── report.py
-│   │   ├── llm/
-│   │   │   ├── __init__.py
-│   │   │   ├── base.py
-│   │   │   ├── openrouter_provider.py
-│   │   │   └── tools.py
-│   │   ├── services/
-│   │   │   ├── auth_service.py
-│   │   │   ├── github_service.py
-│   │   │   ├── analyzer_service.py
-│   │   │   ├── embedding_service.py
-│   │   │   ├── s3_service.py
-│   │   │   ├── interview_service.py
-│   │   │   ├── agent_service.py
-│   │   │   └── report_service.py
-│   │   └── api/
-│   │       ├── deps.py
-│   │       ├── auth.py
-│   │       ├── repositories.py
-│   │       ├── interviews.py
-│   │       ├── reports.py
-│   │       ├── dashboard.py
-│   │       └── history.py
-│   └── tests/
-│       ├── conftest.py
-│       ├── test_auth.py
-│       ├── test_repositories.py
-│       ├── test_interview.py
-│       ├── test_reports.py
-│       └── test_s3.py
-└── frontend/
-    ├── .env.example
-    ├── package.json
-    ├── vite.config.js
-    ├── tailwind.config.js
-    ├── postcss.config.js
-    ├── vercel.json
-    ├── public/
-    │   └── favicon.svg
-    └── src/
-        ├── index.css
-        ├── main.jsx
-        ├── App.jsx
-        ├── api/
-        │   └── client.js
-        ├── context/
-        │   └── AuthContext.jsx
-        ├── components/
-        │   ├── Layout.jsx
-        │   ├── ProtectedRoute.jsx
-        │   ├── Navbar.jsx
-        │   ├── LoadingSpinner.jsx
-        │   ├── CodeBlock.jsx
-        │   └── ScoreChart.jsx
-        └── pages/
-            ├── Landing.jsx
-            ├── Login.jsx
-            ├── Register.jsx
-            ├── Dashboard.jsx
-            ├── ImportRepo.jsx
-            ├── AnalysisProgress.jsx
-            ├── Interview.jsx
-            ├── Report.jsx
-            ├── History.jsx
-            └── Settings.jsx
+│   │   └── main.py
+│   ├── alembic/          # DB migrations
+│   ├── tests/
+│   ├── requirements.txt
+│   └── .env.example
+├── frontend/
+│   ├── src/
+│   │   ├── api/          # Axios client
+│   │   ├── components/
+│   │   ├── context/       # Auth context
+│   │   ├── pages/
+│   │   └── App.jsx
+│   ├── package.json
+│   └── .env.example
+└── README.md
 ```
 
-## Security Notes
 
-- AWS credentials exist only on the backend — never exposed to the frontend
-- S3 bucket is not publicly readable — all access via presigned URLs (15-min expiry)
-- IAM policy scoped to the single application bucket (least privilege)
-- Passwords hashed with bcrypt via passlib
-- JWT tokens in Authorization header, not cookies
-- CORS restricted to the configured frontend origin
-- PostgreSQL is the source of truth — S3 stores only PDF binaries and repo snapshots
