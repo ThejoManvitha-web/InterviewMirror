@@ -8,7 +8,7 @@ class LLMProvider(ABC):
         self,
         messages: list[dict],
         tools: list[dict],
-        tool_choice: str = "auto",
+        tool_choice: str | dict = "auto",
     ) -> dict[str, Any]:
         pass
 

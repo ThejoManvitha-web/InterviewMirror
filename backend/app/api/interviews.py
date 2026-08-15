@@ -68,12 +68,15 @@ async def submit_answer(
       raise HTTPException(status_code=400, detail="Interview already completed")
 
   unanswered = [q for q in session.questions if not q.answer]
+  pending_answer_id = None
   if unanswered:
       latest_q = unanswered[-1]
-      await add_answer(db, latest_q.id, data.answer_text)
+      new_answer = await add_answer(db, latest_q.id, data.answer_text)
+      pending_answer_id = new_answer.id
 
   result = await run_agent_step(
-      db, session_id, session.repository_id, data.answer_text
+      db, session_id, session.repository_id, data.answer_text,
+      pending_answer_id=pending_answer_id,
   )
 
   return _build_step_response(result, session.id)

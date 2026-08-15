@@ -209,6 +209,7 @@ async def run_agent_step(
     session_id: int,
     repository_id: int,
     user_answer: str | None = None,
+    pending_answer_id: int | None = None,
 ) -> dict:
     llm = get_llm_provider()
     session = await db.get(InterviewSession, session_id)
@@ -271,11 +272,47 @@ async def run_agent_step(
     response = {"content": None}
     max_iterations = 10
 
+    # If the caller just submitted an answer, that answer MUST get a
+    # record_evaluation call before we let the agent move on to the next
+    # question or end the interview. Previously tool_choice was always
+    # "auto", which let the model skip record_evaluation entirely for a
+    # given turn (silently leaving that question's Evaluation row empty,
+    # e.g. Q1/Q3/Q4/Q5 in past reports). We now force the tool on the
+    # first turn(s) of a step until it's actually been recorded.
+    needs_evaluation = pending_answer_id is not None
+    force_eval_tool_choice = {
+        "type": "function",
+        "function": {"name": "record_evaluation"},
+    }
+    max_eval_attempts = 3
+    eval_attempts = 0
+
     for _ in range(max_iterations):
-        response = await llm.chat_with_tools(messages, AGENT_TOOLS)
+        tool_choice = "auto"
+        if needs_evaluation and evaluation_data is None:
+            if eval_attempts >= max_eval_attempts:
+                # Stop hammering the model - fall through to the safety net
+                # below instead of burning the rest of max_iterations.
+                break
+            tool_choice = force_eval_tool_choice
+            eval_attempts += 1
+
+        response = await llm.chat_with_tools(messages, AGENT_TOOLS, tool_choice=tool_choice)
         messages.append(response)
 
         if not response.get("tool_calls"):
+            if needs_evaluation and evaluation_data is None:
+                # Model returned plain text instead of calling the forced
+                # tool (some providers do this despite tool_choice). Nudge
+                # it explicitly and try again rather than silently moving on.
+                messages.append({
+                    "role": "user",
+                    "content": (
+                        "You must call record_evaluation for the candidate's "
+                        "last answer before doing anything else."
+                    ),
+                })
+                continue
             break
 
         for tool_call in response["tool_calls"]:
@@ -309,20 +346,16 @@ async def run_agent_step(
                 question_data = q
 
             elif tool_name == "record_evaluation":
-                from app.models.interview import Question, Answer
-                q_result = await db.execute(
-                    select(Question)
-                    .where(Question.session_id == session_id)
-                    .options(selectinload(Question.answer))
-                    .order_by(Question.order_index.desc())
-                    .limit(1)
-                )
-                last_q = q_result.scalar_one_or_none()
-                if last_q and last_q.answer:
+                if pending_answer_id is not None:
                     eval_obj = await add_evaluation(
-                        db, last_q.answer.id, arguments
+                        db, pending_answer_id, arguments
                     )
                     evaluation_data = eval_obj
+                else:
+                    log.warning(
+                        "record_evaluation_called_with_no_pending_answer",
+                        session_id=session_id,
+                    )
 
             elif tool_name == "end_interview":
                 interview_ended = True
@@ -336,6 +369,30 @@ async def run_agent_step(
 
         if interview_ended:
             break
+
+    if needs_evaluation and evaluation_data is None and pending_answer_id is not None:
+        log.warning(
+            "evaluation_not_recorded_falling_back",
+            session_id=session_id,
+            answer_id=pending_answer_id,
+            eval_attempts=eval_attempts,
+        )
+        evaluation_data = await add_evaluation(db, pending_answer_id, {
+            "score": 0,
+            "technical_correctness": 0,
+            "code_understanding": 0,
+            "architecture_understanding": 0,
+            "communication": 0,
+            "practical_thinking": 0,
+            "strengths": [],
+            "weaknesses": [
+                "Automated evaluation failed to run for this answer "
+                f"(the agent did not return a scored evaluation after "
+                f"{eval_attempts} attempts). Score defaulted to 0 — "
+                "treat as missing data, not a true assessment.",
+            ],
+            "ideal_answer": None,
+        })
 
     return {
         "question": question_data,

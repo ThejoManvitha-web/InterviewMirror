@@ -23,7 +23,7 @@ class OpenRouterProvider(LLMProvider):
         self,
         messages: list[dict],
         tools: list[dict],
-        tool_choice: str = "auto",
+        tool_choice: str | dict = "auto",
         max_tokens: int = 4096,
     ) -> dict[str, Any]:
         response = await self.client.chat.completions.create(
